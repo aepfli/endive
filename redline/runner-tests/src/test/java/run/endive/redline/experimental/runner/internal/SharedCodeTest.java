@@ -232,10 +232,14 @@ public class SharedCodeTest {
     public void mappingIsReleasedWithTheLastInstanceAndMadeAgain() throws Exception {
         var code = compile(ROUNDTRIP);
         long before = SharedCode.mapped();
+        // all open while counting, so no collection between builds can drop the mapping
+        var instances = new ArrayList<Instance>();
         for (int i = 0; i < 3; i++) {
-            build(code, i).close();
+            instances.add(build(code, i));
         }
         assertEquals(1, SharedCode.mapped() - before);
+        instances.forEach(Instance::close);
+        instances.clear();
         assertTrue(
                 collected(() -> !SharedCode.isLive(code)),
                 "the mapping outlived every instance using it");

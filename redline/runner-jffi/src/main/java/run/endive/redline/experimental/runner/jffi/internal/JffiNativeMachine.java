@@ -467,18 +467,19 @@ public final class JffiNativeMachine implements Machine {
     // What the shared import stubs call
     @SuppressWarnings("checkstyle:IllegalCatch")
     private static long importFromCtx(int funcId, long ctxAddr) {
+        JffiNativeMachine m;
         try {
             var ref = BY_OWNER.get(MEM.getLong(ctxAddr + CtxBuffer.OWNER_ID));
-            var m = ref == null ? null : ref.get();
-            if (m != null) {
-                return m.importDispatchDirect(funcId);
-            }
+            m = ref == null ? null : ref.get();
         } catch (Throwable t) {
-            // the lookup allocates, and an error escaping a closure is lost
+            // The lookup allocates, and an error escaping a closure is lost: the caller is
+            // running, so its context is live, and unwinding fails the call
+            MEM.putInt(ctxAddr + CtxBuffer.TRAP_CODE, CtxBuffer.TRAP_HOST_EXCEPTION);
+            return 0L;
         }
-        // No machine to hand the call to: unwind the guest, which fails the call
-        MEM.putInt(ctxAddr + CtxBuffer.TRAP_CODE, CtxBuffer.TRAP_HOST_EXCEPTION);
-        return 0L;
+        // 0 when the machine is gone, which no running code can observe; its context may be
+        // freed by then, so nothing is written to it
+        return m == null ? 0L : m.importDispatchDirect(funcId);
     }
 
     private static void setClosureReturn(Closure.Buffer buf, long result, FunctionType funcType) {
@@ -969,7 +970,7 @@ public final class JffiNativeMachine implements Machine {
         if (trapCode == CtxBuffer.TRAP_INTERRUPTED) {
             return new WasmInterruptedException("Thread interrupted");
         }
-        // marked by an import stub that could not reach its instance's host function
+        // marked by an import stub whose lookup of its instance failed
         if (trapCode == CtxBuffer.TRAP_HOST_EXCEPTION) {
             return new WasmEngineException("host function could not be called");
         }

@@ -505,18 +505,19 @@ public final class NativeMachine implements Machine {
     @SuppressWarnings({"unused", "checkstyle:IllegalCatch"}) // called through IMPORT_FROM_CTX
     private static long importFromCtx(int funcId, MemorySegment ctxPtr) {
         long ctx = ctxPtr.address();
+        NativeMachine m;
         try {
             var ref = BY_OWNER.get(ALL.get(ValueLayout.JAVA_LONG, ctx + CtxBuffer.OWNER_ID));
-            var m = ref == null ? null : ref.get();
-            if (m != null) {
-                return m.importDispatchDirect(funcId);
-            }
+            m = ref == null ? null : ref.get();
         } catch (Throwable t) {
-            // the lookup allocates, and an error escaping an upcall would end the JVM
+            // The lookup allocates, and an error escaping an upcall would end the JVM:
+            // the caller is running, so its context is live, and unwinding fails the call
+            ALL.set(ValueLayout.JAVA_INT, ctx + CtxBuffer.TRAP_CODE, CtxBuffer.TRAP_HOST_EXCEPTION);
+            return 0L;
         }
-        // No machine to hand the call to: unwind the guest, which fails the call
-        ALL.set(ValueLayout.JAVA_INT, ctx + CtxBuffer.TRAP_CODE, CtxBuffer.TRAP_HOST_EXCEPTION);
-        return 0L;
+        // 0 when the machine is gone, which no running code can observe; its context may be
+        // freed by then, so nothing is written to it
+        return m == null ? 0L : m.importDispatchDirect(funcId);
     }
 
     /**
@@ -970,7 +971,7 @@ public final class NativeMachine implements Machine {
                     new TrapException("indirect call type mismatch");
             case CtxBuffer.TRAP_UNALIGNED_ATOMIC -> new TrapException("unaligned atomic");
             case CtxBuffer.TRAP_INTERRUPTED -> new WasmInterruptedException("Thread interrupted");
-            // marked by an import stub that could not reach its instance's host function
+            // marked by an import stub whose lookup of its instance failed
             case CtxBuffer.TRAP_HOST_EXCEPTION ->
                     new WasmEngineException("host function could not be called");
             default -> new WasmEngineException("trap: unknown code " + trapCode);
