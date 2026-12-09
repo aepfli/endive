@@ -58,6 +58,8 @@ public final class NativeMachine implements Machine {
     private static final ConcurrentHashMap<Long, WeakReference<NativeMachine>> BY_OWNER =
             new ConcurrentHashMap<>();
     private static final Cleaner OWNER_CLEANER = Cleaner.create();
+    // All of memory, so the import stubs read and mark a context without making a view of it
+    private static final MemorySegment ALL = MemorySegment.NULL.reinterpret(Long.MAX_VALUE);
     private static final MethodHandle IMPORT_FROM_CTX;
 
     // Conversion handles for adapting downcalls to uniform (MS, MS, long[]) → long.
@@ -200,6 +202,17 @@ public final class NativeMachine implements Machine {
             int rawType = module.functionSection().getFunctionType(i);
             funcTypesArray.set(ValueLayout.JAVA_INT, (long) funcId * 4, canonicalTypeMap[rawType]);
         }
+
+        // The code is charged once, by the mapping it shares, so charge this machine's own
+        // buffers here, and a mapping's worth for its stubs: dead machines still pace collection
+        long machineBytes =
+                ctxBuffer.byteSize()
+                        + funcTable.byteSize()
+                        + argsBuffer.byteSize()
+                        + funcTypesArray.byteSize()
+                        + NativeFootprint.MAPPING_COST;
+        ctxBuffer.reinterpret(arena, ignored -> NativeFootprint.freed(machineBytes));
+        NativeFootprint.allocated(machineBytes);
 
         // NativeTables: tables are created by Instance via tableFactory, but Instance
         // hasn't finished constructing yet (tables created after Machine). We'll
@@ -488,14 +501,22 @@ public final class NativeMachine implements Machine {
         return Linker.nativeLinker().upcallStub(dropper, desc, arena);
     }
 
-    // What the shared import stubs call; 0 when the machine is gone, which no running code can
-    // observe
-    @SuppressWarnings("unused") // called through IMPORT_FROM_CTX
+    // What the shared import stubs call
+    @SuppressWarnings({"unused", "checkstyle:IllegalCatch"}) // called through IMPORT_FROM_CTX
     private static long importFromCtx(int funcId, MemorySegment ctxPtr) {
-        long owner = ctxPtr.reinterpret(CTX_SIZE).get(ValueLayout.JAVA_LONG, CtxBuffer.OWNER_ID);
-        var ref = BY_OWNER.get(owner);
-        var m = ref == null ? null : ref.get();
-        return m == null ? 0L : m.importDispatchDirect(funcId);
+        long ctx = ctxPtr.address();
+        try {
+            var ref = BY_OWNER.get(ALL.get(ValueLayout.JAVA_LONG, ctx + CtxBuffer.OWNER_ID));
+            var m = ref == null ? null : ref.get();
+            if (m != null) {
+                return m.importDispatchDirect(funcId);
+            }
+        } catch (Throwable t) {
+            // the lookup allocates, and an error escaping an upcall would end the JVM
+        }
+        // No machine to hand the call to: unwind the guest, which fails the call
+        ALL.set(ValueLayout.JAVA_INT, ctx + CtxBuffer.TRAP_CODE, CtxBuffer.TRAP_HOST_EXCEPTION);
+        return 0L;
     }
 
     /**
@@ -949,6 +970,9 @@ public final class NativeMachine implements Machine {
                     new TrapException("indirect call type mismatch");
             case CtxBuffer.TRAP_UNALIGNED_ATOMIC -> new TrapException("unaligned atomic");
             case CtxBuffer.TRAP_INTERRUPTED -> new WasmInterruptedException("Thread interrupted");
+            // marked by an import stub that could not reach its instance's host function
+            case CtxBuffer.TRAP_HOST_EXCEPTION ->
+                    new WasmEngineException("host function could not be called");
             default -> new WasmEngineException("trap: unknown code " + trapCode);
         };
     }

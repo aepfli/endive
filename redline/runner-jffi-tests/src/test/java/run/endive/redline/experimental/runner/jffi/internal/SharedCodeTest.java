@@ -1,12 +1,19 @@
 package run.endive.redline.experimental.runner.jffi.internal;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
+import java.util.function.IntSupplier;
 import org.junit.jupiter.api.Test;
 import run.endive.corpus.CorpusResources;
 import run.endive.redline.experimental.api.NativeCode;
@@ -14,31 +21,37 @@ import run.endive.redline.experimental.api.internal.RedlineTarget;
 import run.endive.redline.experimental.compiler.internal.NativeCompiler;
 import run.endive.redline.experimental.runner.jffi.JffiNativeMachineFactory;
 import run.endive.runtime.HostFunction;
+import run.endive.runtime.ImportTable;
 import run.endive.runtime.ImportValues;
 import run.endive.runtime.Instance;
+import run.endive.runtime.TableInstance;
 import run.endive.wasm.Parser;
 import run.endive.wasm.WasmModule;
 import run.endive.wasm.types.FunctionType;
+import run.endive.wasm.types.Table;
+import run.endive.wasm.types.TableLimits;
 import run.endive.wasm.types.ValType;
 import run.endive.wasm.types.Value;
 
 /**
  * Instances linked from one {@link NativeCode} share one executable copy of it, and the
  * import stubs in that copy find the calling instance through its context. Each instance
- * must still reach its own host functions.
+ * must still reach its own host functions, however it is called.
  */
 public class SharedCodeTest {
 
-    private static final WasmModule MODULE =
+    private static final WasmModule ROUNDTRIP =
             Parser.parse(CorpusResources.getResource("compiled/host-import-roundtrip.wat.wasm"));
+    private static final WasmModule SHARED_TABLE =
+            Parser.parse(CorpusResources.getResource("compiled/shared-code-table.wat.wasm"));
 
-    private static NativeCode compile() {
-        return NativeCompiler.compile(RedlineTarget.detectHost().orElseThrow().triple(), MODULE);
+    private static NativeCode compile(WasmModule module) {
+        return NativeCompiler.compile(RedlineTarget.detectHost().orElseThrow().triple(), module);
     }
 
     @Test
     public void instancesOfOneCodeShareOneMapping() {
-        var code = compile();
+        var code = compile(ROUNDTRIP);
         long before = JffiSharedCode.mapped();
         try (var a = build(code, 1);
                 var b = build(code, 2);
@@ -53,8 +66,8 @@ public class SharedCodeTest {
     @Test
     public void differentCodeIsNotShared() {
         long before = JffiSharedCode.mapped();
-        try (var a = build(compile(), 1);
-                var b = build(compile(), 2)) {
+        try (var a = build(compile(ROUNDTRIP), 1);
+                var b = build(compile(ROUNDTRIP), 2)) {
             assertEquals(2, JffiSharedCode.mapped() - before);
             assertEquals(21, sum(a));
             assertEquals(22, sum(b));
@@ -63,23 +76,56 @@ public class SharedCodeTest {
 
     @Test
     public void eachInstanceReachesItsOwnHostFunctions() {
-        var code = compile();
-        try (var a = build(code, 100);
-                var b = build(code, 200)) {
+        var code = compile(ROUNDTRIP);
+        try (var a = build(code, 1);
+                var b = build(code, 2)) {
             for (int i = 0; i < 100; i++) {
-                assertEquals(120, sum(a));
-                assertEquals(220, sum(b));
+                for (var instance : List.of(a, b)) {
+                    int k = instance == a ? 1 : 2;
+                    assertEquals(k + 20, sum(instance));
+                    assertEquals(
+                            k + 0.5f, Value.longToFloat(instance.export("callRetF32").apply()[0]));
+                    assertEquals(
+                            k + 0.25d,
+                            Value.longToDouble(instance.export("callRetF64").apply()[0]));
+                    // the host is handed -1, and answers with its instance's value
+                    assertEquals(k, (int) instance.export("callTakeI32").apply()[0]);
+                }
             }
-            // and the other marshalled results, through the same shared stubs
-            assertEquals(1.5f, Value.longToFloat(a.export("callRetF32").apply()[0]));
-            assertEquals(2.5d, Value.longToDouble(b.export("callRetF64").apply()[0]));
-            assertEquals(1, (int) b.export("callTakeI32").apply()[0]);
+        }
+    }
+
+    @Test
+    public void instancesOfOneCodeShareATable() {
+        var code = compile(SHARED_TABLE);
+        var table = table();
+        try (var a = buildShared(code, table, () -> 1);
+                var b = buildShared(code, table, () -> 2)) {
+            // each puts its own defined function and its own import in the table
+            a.export("put").apply(0);
+            b.export("put").apply(1);
+            a.export("putImport").apply(2);
+            b.export("putImport").apply(3);
+            int[] owner = {1, 2, 1, 2};
+            for (int slot = 0; slot < 4; slot++) {
+                assertEquals(owner[slot], ci(a, slot), "a calling slot " + slot);
+                assertEquals(owner[slot], ci(b, slot), "b calling slot " + slot);
+            }
+
+            // a host function that calls back into the others, through the same stubs
+            try (var c =
+                    buildShared(
+                            code, table(), () -> ci(a, 1) * 10 + ci(b, 0) + callHost(a) * 100)) {
+                assertEquals(121, callHost(c));
+                c.export("putImport").apply(0);
+                assertEquals(121, ci(c, 0), "through its own import, from its own table");
+            }
         }
     }
 
     @Test
     public void instancesCallTheirOwnHostFunctionsConcurrently() throws Exception {
-        var code = compile();
+        var code = compile(ROUNDTRIP);
         int n = 8;
         var instances = new ArrayList<Instance>();
         ExecutorService pool = Executors.newFixedThreadPool(n);
@@ -103,7 +149,7 @@ public class SharedCodeTest {
                                 }));
             }
             for (var r : results) {
-                assertEquals(true, r.get(), "an instance reached another one's host function");
+                assertTrue(r.get(), "an instance reached another one's host function");
             }
         } finally {
             pool.shutdownNow();
@@ -112,28 +158,140 @@ public class SharedCodeTest {
     }
 
     @Test
-    public void codeOutlivesTheInstancesThatAreGone() throws Exception {
-        var code = compile();
-        var survivor = build(code, 7);
-        for (int i = 0; i < 20; i++) {
-            try (var gone = build(code, i)) {
-                assertEquals(i + 20, sum(gone));
+    public void instancesComeAndGoWhileCollectionsRun() throws Exception {
+        var code = compile(SHARED_TABLE);
+        int threads = 4;
+        var stop = new AtomicBoolean();
+        var collector =
+                new Thread(
+                        () -> {
+                            while (!stop.get()) {
+                                System.gc();
+                                try {
+                                    Thread.sleep(2);
+                                } catch (InterruptedException e) {
+                                    return;
+                                }
+                            }
+                        });
+        collector.setDaemon(true);
+        collector.start();
+        var wrong = new AtomicInteger();
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        try {
+            var done = new ArrayList<Future<?>>();
+            for (int t = 0; t < threads; t++) {
+                int base = t * 100_000;
+                done.add(
+                        pool.submit(
+                                () -> {
+                                    for (int r = 0; r < 300; r++) {
+                                        int v = base + r;
+                                        // dropped without close, so collections free them
+                                        var instance = buildShared(code, table(), () -> v);
+                                        instance.export("putImport").apply(0);
+                                        instance.export("put").apply(1);
+                                        if (callHost(instance) != v
+                                                || ci(instance, 0) != v
+                                                || ci(instance, 1) != v) {
+                                            wrong.incrementAndGet();
+                                        }
+                                    }
+                                }));
             }
+            for (var f : done) {
+                f.get();
+            }
+        } finally {
+            stop.set(true);
+            pool.shutdownNow();
         }
-        for (int i = 0; i < 5; i++) {
+        assertEquals(0, wrong.get(), "a call reached another instance's host function");
+    }
+
+    @Test
+    public void codeOutlivesTheInstancesThatAreGone() throws Exception {
+        var code = compile(ROUNDTRIP);
+        var survivor = build(code, 7);
+        var gone = new ArrayList<WeakReference<Instance>>();
+        for (int i = 0; i < 20; i++) {
+            var instance = build(code, i);
+            assertEquals(i + 20, sum(instance));
+            instance.close();
+            gone.add(new WeakReference<>(instance));
+        }
+        assertTrue(
+                collected(() -> gone.stream().allMatch(ref -> ref.get() == null)),
+                "the closed instances were never collected");
+        assertTrue(JffiSharedCode.isLive(code), "the survivor still holds the code");
+        assertEquals(27, sum(survivor));
+        survivor.close();
+    }
+
+    @Test
+    public void mappingIsReleasedWithTheLastInstanceAndMadeAgain() throws Exception {
+        var code = compile(ROUNDTRIP);
+        long before = JffiSharedCode.mapped();
+        for (int i = 0; i < 3; i++) {
+            build(code, i).close();
+        }
+        assertEquals(1, JffiSharedCode.mapped() - before);
+        assertTrue(
+                collected(() -> !JffiSharedCode.isLive(code)),
+                "the mapping outlived every instance using it");
+
+        try (var again = build(code, 5)) {
+            assertEquals(2, JffiSharedCode.mapped() - before, "a new instance maps the code again");
+            assertEquals(25, sum(again));
+        }
+    }
+
+    @Test
+    public void codeStaysMappedWhileAnInstanceUsesIt() throws Exception {
+        var code = compile(ROUNDTRIP);
+        try (var instance = build(code, 3)) {
+            assertFalse(
+                    collected(() -> !JffiSharedCode.isLive(code), 20),
+                    "released under a live instance");
+            assertEquals(23, sum(instance));
+        }
+    }
+
+    // collects until done, or gives up
+    private static boolean collected(BooleanSupplier done) throws InterruptedException {
+        return collected(done, 500);
+    }
+
+    private static boolean collected(BooleanSupplier done, int tries) throws InterruptedException {
+        for (int i = 0; i < tries; i++) {
+            if (done.getAsBoolean()) {
+                return true;
+            }
             System.gc();
             Thread.sleep(10);
-            assertEquals(27, sum(survivor));
         }
-        survivor.close();
+        return done.getAsBoolean();
     }
 
     private static long sum(Instance instance) {
         return instance.export("callRetPairSum").apply()[0];
     }
 
-    // retPair returns (first, 20): the instance's own value
-    private static Instance build(NativeCode code, int first) {
+    private static int callHost(Instance instance) {
+        return (int) instance.export("callHost").apply()[0];
+    }
+
+    private static int ci(Instance instance, int slot) {
+        return (int) instance.export("ci").apply(slot)[0];
+    }
+
+    private static TableInstance table() {
+        return JffiNativeMachineFactory.createImportTable(
+                new Table(ValType.FuncRef, new TableLimits(4, 4)), Value.REF_NULL_VALUE);
+    }
+
+    // every host function answers with values of its own instance, k
+    private static Instance build(NativeCode code, int k) {
         var imports =
                 ImportValues.builder()
                         .addFunction(
@@ -141,25 +299,42 @@ public class SharedCodeTest {
                                         "host",
                                         "retF32",
                                         FunctionType.of(List.of(), List.of(ValType.F32)),
-                                        (inst, args) -> new long[] {Value.floatToLong(1.5f)}),
+                                        (inst, args) -> new long[] {Value.floatToLong(k + 0.5f)}),
                                 new HostFunction(
                                         "host",
                                         "retF64",
                                         FunctionType.of(List.of(), List.of(ValType.F64)),
-                                        (inst, args) -> new long[] {Value.doubleToLong(2.5d)}),
+                                        (inst, args) -> new long[] {Value.doubleToLong(k + 0.25d)}),
                                 new HostFunction(
                                         "host",
                                         "takeI32",
                                         FunctionType.of(List.of(ValType.I32), List.of(ValType.I32)),
-                                        (inst, args) -> new long[] {args[0] == -1L ? 1 : 0}),
+                                        (inst, args) -> new long[] {args[0] == -1L ? k : -k}),
                                 new HostFunction(
                                         "host",
                                         "retPair",
                                         FunctionType.of(
                                                 List.of(), List.of(ValType.I32, ValType.I32)),
-                                        (inst, args) -> new long[] {first, 20}))
+                                        (inst, args) -> new long[] {k, 20}))
                         .build();
-        return JffiNativeMachineFactory.builder(MODULE)
+        return JffiNativeMachineFactory.builder(ROUNDTRIP)
+                .withImportValues(imports)
+                .withPrecompiledCode(code)
+                .build();
+    }
+
+    private static Instance buildShared(NativeCode code, TableInstance table, IntSupplier id) {
+        var imports =
+                ImportValues.builder()
+                        .addFunction(
+                                new HostFunction(
+                                        "host",
+                                        "id",
+                                        FunctionType.of(List.of(), List.of(ValType.I32)),
+                                        (inst, args) -> new long[] {id.getAsInt()}))
+                        .addTable(new ImportTable("env", "t", table))
+                        .build();
+        return JffiNativeMachineFactory.builder(SHARED_TABLE)
                 .withImportValues(imports)
                 .withPrecompiledCode(code)
                 .build();

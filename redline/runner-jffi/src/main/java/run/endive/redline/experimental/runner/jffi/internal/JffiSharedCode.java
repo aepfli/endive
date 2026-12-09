@@ -43,6 +43,12 @@ final class JffiSharedCode {
         return mapped;
     }
 
+    /** Whether {@code code} is mapped, for tests to see a mapping is released. */
+    static synchronized boolean isLive(NativeCode code) {
+        var ref = CACHE.get(code);
+        return ref != null && ref.get() != null;
+    }
+
     /** Returns the mapping of {@code code}, making it if no live machine shares one. */
     static synchronized JffiSharedCode of(NativeCode code, FunctionType[] importTypes) {
         var ref = CACHE.get(code);

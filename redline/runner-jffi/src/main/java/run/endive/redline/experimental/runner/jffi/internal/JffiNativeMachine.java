@@ -23,6 +23,7 @@ import run.endive.redline.experimental.api.NativeCode;
 import run.endive.redline.experimental.api.internal.CtxBuffer;
 import run.endive.redline.experimental.api.internal.InterruptWatchdog;
 import run.endive.redline.experimental.api.internal.NativeCodeCheck;
+import run.endive.redline.experimental.api.internal.NativeFootprint;
 import run.endive.redline.experimental.api.internal.TypeMapUtils;
 import run.endive.runtime.Instance;
 import run.endive.runtime.Machine;
@@ -222,6 +223,18 @@ public final class JffiNativeMachine implements Machine {
         this.tableWritersAddr = tableCount > 0 ? allocate((long) tableCount * 4) : 0L;
         this.tablesInitialized = false;
 
+        // The code is charged once, by the mapping it shares, so charge this machine's own
+        // buffers here, and a mapping's worth for its closures: dead machines still pace
+        // collection, and closure slots are limited
+        long machineBytes =
+                CTX_SIZE
+                        + funcTableSize
+                        + (long) CtxBuffer.ARGS_BUFFER_CAPACITY * 8
+                        + funcTypesArraySize
+                        + NativeFootprint.MAPPING_COST;
+        frees.push(() -> NativeFootprint.freed(machineBytes));
+        NativeFootprint.allocated(machineBytes);
+
         // Host stubs are called by compiled code with the platform ABI
         var upcalls = new Upcalls(this);
         this.trampolineHandle = track(createTrampolineStub(upcalls));
@@ -290,7 +303,7 @@ public final class JffiNativeMachine implements Machine {
     }
 
     private Closure.Handle track(Closure.Handle handle) {
-        // a disposed slot is reused by other instances, so it goes with the code
+        // a disposed slot is reused by other closures, so it goes with this machine
         frees.push(handle::dispose);
         return handle;
     }
@@ -451,12 +464,21 @@ public final class JffiNativeMachine implements Machine {
         return handle;
     }
 
-    // What the shared import stubs call; 0 when the machine is gone, which no running code can
-    // observe
+    // What the shared import stubs call
+    @SuppressWarnings("checkstyle:IllegalCatch")
     private static long importFromCtx(int funcId, long ctxAddr) {
-        var ref = BY_OWNER.get(MEM.getLong(ctxAddr + CtxBuffer.OWNER_ID));
-        var m = ref == null ? null : ref.get();
-        return m == null ? 0L : m.importDispatchDirect(funcId);
+        try {
+            var ref = BY_OWNER.get(MEM.getLong(ctxAddr + CtxBuffer.OWNER_ID));
+            var m = ref == null ? null : ref.get();
+            if (m != null) {
+                return m.importDispatchDirect(funcId);
+            }
+        } catch (Throwable t) {
+            // the lookup allocates, and an error escaping a closure is lost
+        }
+        // No machine to hand the call to: unwind the guest, which fails the call
+        MEM.putInt(ctxAddr + CtxBuffer.TRAP_CODE, CtxBuffer.TRAP_HOST_EXCEPTION);
+        return 0L;
     }
 
     private static void setClosureReturn(Closure.Buffer buf, long result, FunctionType funcType) {
@@ -946,6 +968,10 @@ public final class JffiNativeMachine implements Machine {
         }
         if (trapCode == CtxBuffer.TRAP_INTERRUPTED) {
             return new WasmInterruptedException("Thread interrupted");
+        }
+        // marked by an import stub that could not reach its instance's host function
+        if (trapCode == CtxBuffer.TRAP_HOST_EXCEPTION) {
+            return new WasmEngineException("host function could not be called");
         }
         return new WasmEngineException("trap: unknown code " + trapCode);
     }
