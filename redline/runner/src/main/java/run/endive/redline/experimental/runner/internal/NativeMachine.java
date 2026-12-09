@@ -28,6 +28,9 @@ import run.endive.runtime.TrapException;
 import run.endive.runtime.WasmInterruptedException;
 import run.endive.runtime.WasmRuntimeException;
 import run.endive.wasm.WasmEngineException;
+import run.endive.wasm.WasmModule;
+import run.endive.wasm.types.ExternalType;
+import run.endive.wasm.types.FunctionImport;
 import run.endive.wasm.types.FunctionType;
 import run.endive.wasm.types.ValType;
 import run.endive.wasm.types.Value;
@@ -94,7 +97,7 @@ public final class NativeMachine implements Machine {
                     lookup.findStatic(
                             NativeMachine.class,
                             "importFromCtx",
-                            MethodType.methodType(long.class, int.class, MemorySegment.class));
+                            MethodType.methodType(long.class, int.class, long.class));
         } catch (NoSuchMethodException | IllegalAccessException e) {
             throw new ExceptionInInitializerError(e);
         }
@@ -229,10 +232,6 @@ public final class NativeMachine implements Machine {
         // Host stubs are called by compiled code with the platform ABI
         MemorySegment trampolineStub = createTrampolineStub();
         MemorySegment memGrowStub = createMemGrowStub();
-        FunctionType[] importTypes = new FunctionType[numImports];
-        for (int funcId = 0; funcId < numImports; funcId++) {
-            importTypes[funcId] = instance.imports().function(funcId).functionType();
-        }
 
         // Write pointers to ctxBuffer
         ctxBuffer.set(ValueLayout.JAVA_LONG, CtxBuffer.FUNC_TABLE_PTR, funcTable.address());
@@ -248,7 +247,7 @@ public final class NativeMachine implements Machine {
 
         // Shared import stubs find this machine by the owner id in the context
         BY_OWNER.put(id, new WeakReference<>(this));
-        this.sharedCode = SharedCode.of(code, importTypes);
+        this.sharedCode = SharedCode.of(code, importTypes(module, numImports));
         this.codeRegion = sharedCode.region();
 
         try {
@@ -279,6 +278,24 @@ public final class NativeMachine implements Machine {
         } catch (Throwable e) {
             throw new WasmEngineException("Failed to set up native code", e);
         }
+    }
+
+    /**
+     * The types {@code module} declares for its function imports: what the import trampolines
+     * were compiled for, so what the stubs shared with them must take.
+     */
+    static FunctionType[] importTypes(WasmModule module, int numImports) {
+        var types = new FunctionType[numImports];
+        int funcId = 0;
+        for (int i = 0; i < module.importSection().importCount(); i++) {
+            var imp = module.importSection().getImport(i);
+            if (imp.importType() == ExternalType.FUNCTION) {
+                types[funcId++] =
+                        (FunctionType)
+                                module.typeSection().getType(((FunctionImport) imp).typeIndex());
+            }
+        }
+        return types;
     }
 
     /** Binds a global this module defines to its slot, as the instance creates it. */
@@ -432,8 +449,10 @@ public final class NativeMachine implements Machine {
         // Build the native descriptor matching compiled function convention:
         // (ADDRESS memBase, ADDRESS ctxPtr, typed_params...) -> typed_return
         var layouts = new ArrayList<ValueLayout>();
-        layouts.add(ValueLayout.ADDRESS); // memBase
-        layouts.add(ValueLayout.ADDRESS); // ctxPtr
+        // Plain longs: an ADDRESS would make the upcall allocate a MemorySegment for each before
+        // importFromCtx can catch anything, and an error escaping an upcall ends the JVM
+        layouts.add(ValueLayout.JAVA_LONG); // memBase
+        layouts.add(ValueLayout.JAVA_LONG); // ctxPtr
         for (ValType param : funcType.params()) {
             layouts.add(valTypeToLayout(param));
         }
@@ -458,8 +477,8 @@ public final class NativeMachine implements Machine {
 
         // Build Java param types for the MethodHandle
         var targetParamTypes = new ArrayList<Class<?>>();
-        targetParamTypes.add(MemorySegment.class); // memBase
-        targetParamTypes.add(MemorySegment.class); // ctxPtr
+        targetParamTypes.add(long.class); // memBase
+        targetParamTypes.add(long.class); // ctxPtr
         for (ValType param : funcType.params()) {
             targetParamTypes.add(valTypeToJavaClass(param));
         }
@@ -469,7 +488,7 @@ public final class NativeMachine implements Machine {
         // Now: (ctxPtr) -> long
 
         // Keep only ctxPtr: the wasm params are read from the args buffer
-        MethodHandle dropper = MethodHandles.dropArguments(directHandler, 0, MemorySegment.class);
+        MethodHandle dropper = MethodHandles.dropArguments(directHandler, 0, long.class);
         dropper =
                 MethodHandles.dropArguments(
                         dropper,
@@ -506,8 +525,7 @@ public final class NativeMachine implements Machine {
 
     // What the shared import stubs call
     @SuppressWarnings({"unused", "checkstyle:IllegalCatch"}) // called through IMPORT_FROM_CTX
-    private static long importFromCtx(int funcId, MemorySegment ctxPtr) {
-        long ctx = ctxPtr.address();
+    private static long importFromCtx(int funcId, long ctx) {
         NativeMachine m;
         try {
             var ref = BY_OWNER.get(ALL.get(ValueLayout.JAVA_LONG, ctx + CtxBuffer.OWNER_ID));

@@ -2,6 +2,7 @@ package run.endive.redline.experimental.runner.jffi.internal;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.ref.WeakReference;
@@ -159,8 +160,13 @@ public class SharedCodeTest {
 
     @Test
     public void instancesComeAndGoWhileCollectionsRun() throws Exception {
-        var code = compile(SHARED_TABLE);
-        int threads = 4;
+        // several codes and few threads, so each code's instances often all die between
+        // collections and its mapping is released and made again
+        int threads = 3;
+        var codes = new ArrayList<NativeCode>();
+        for (int c = 0; c < 6; c++) {
+            codes.add(compile(SHARED_TABLE));
+        }
         var stop = new AtomicBoolean();
         var collector =
                 new Thread(
@@ -185,8 +191,9 @@ public class SharedCodeTest {
                 done.add(
                         pool.submit(
                                 () -> {
-                                    for (int r = 0; r < 300; r++) {
+                                    for (int r = 0; r < 600; r++) {
                                         int v = base + r;
+                                        var code = codes.get(r % codes.size());
                                         // dropped without close, so collections free them
                                         var instance = buildShared(code, table(), () -> v);
                                         instance.export("putImport").apply(0);
@@ -207,6 +214,53 @@ public class SharedCodeTest {
             pool.shutdownNow();
         }
         assertEquals(0, wrong.get(), "a call reached another instance's host function");
+    }
+
+    @Test
+    public void aHostExceptionReachesOnlyItsOwnCaller() {
+        var code = compile(SHARED_TABLE);
+        var table = table();
+        try (var failing =
+                        buildShared(
+                                code,
+                                table,
+                                () -> {
+                                    throw new IllegalStateException("from the failing host");
+                                });
+                var fine = buildShared(code, table, () -> 2)) {
+            var thrown = assertThrows(IllegalStateException.class, () -> callHost(failing));
+            assertEquals("from the failing host", thrown.getMessage());
+            assertEquals(2, callHost(fine), "the other instance is not affected");
+
+            // through the table: the owner's host throws, to whoever called
+            failing.export("putImport").apply(0);
+            fine.export("putImport").apply(1);
+            assertThrows(IllegalStateException.class, () -> ci(fine, 0));
+            assertEquals(2, ci(fine, 1));
+            assertEquals(2, ci(failing, 1));
+        }
+    }
+
+    @Test
+    public void aDroppedInstancesFunctionsStayCallableThroughATable() throws Exception {
+        var code = compile(SHARED_TABLE);
+        var table = table();
+        try (var caller = buildShared(code, table, () -> 2)) {
+            for (int round = 0; round < 50; round++) {
+                putAndDrop(code, table, round);
+                System.gc();
+                // the table keeps the owner, so its function and its import still answer
+                assertEquals(round, ci(caller, 0), "its defined function, round " + round);
+                assertEquals(round, ci(caller, 1), "its import, round " + round);
+            }
+        }
+    }
+
+    // in its own frame, so nothing but the table holds the instance afterwards
+    private static void putAndDrop(NativeCode code, TableInstance table, int id) {
+        var owner = buildShared(code, table, () -> id);
+        owner.export("put").apply(0);
+        owner.export("putImport").apply(1);
     }
 
     @Test
@@ -245,10 +299,11 @@ public class SharedCodeTest {
         assertTrue(
                 collected(() -> !JffiSharedCode.isLive(code)),
                 "the mapping outlived every instance using it");
-        // the cleanup that unmaps the region and frees the stubs drops it from the mapped set
+        // dropped from the mapped set by the cleanup that unmaps the region and frees the
+        // stubs, as it runs: this proves the cleanup ran, not that the unmap succeeded
         assertTrue(
                 collected(() -> !JffiSharedCode.isMapped(address)),
-                "the region was never unmapped");
+                "the region's cleanup never ran");
 
         try (var again = build(code, 5)) {
             assertEquals(2, JffiSharedCode.mapped() - before, "a new instance maps the code again");
