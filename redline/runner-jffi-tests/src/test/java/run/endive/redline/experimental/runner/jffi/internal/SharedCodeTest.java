@@ -167,6 +167,7 @@ public class SharedCodeTest {
         for (int c = 0; c < 6; c++) {
             codes.add(compile(SHARED_TABLE));
         }
+        long before = JffiSharedCode.mapped();
         var stop = new AtomicBoolean();
         var collector =
                 new Thread(
@@ -214,6 +215,9 @@ public class SharedCodeTest {
             pool.shutdownNow();
         }
         assertEquals(0, wrong.get(), "a call reached another instance's host function");
+        assertTrue(
+                JffiSharedCode.mapped() - before > codes.size(),
+                "no mapping was ever released and made again");
     }
 
     @Test

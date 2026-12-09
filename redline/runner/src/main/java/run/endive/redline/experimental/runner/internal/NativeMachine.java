@@ -528,8 +528,15 @@ public final class NativeMachine implements Machine {
     private static long importFromCtx(int funcId, long ctx) {
         NativeMachine m;
         try {
-            var ref = BY_OWNER.get(ALL.get(ValueLayout.JAVA_LONG, ctx + CtxBuffer.OWNER_ID));
-            m = ref == null ? null : ref.get();
+            long owner = ALL.get(ValueLayout.JAVA_LONG, ctx + CtxBuffer.OWNER_ID);
+            // Mostly the call comes from the machine running on this thread: no map, no boxing
+            var running = RUNNING.get();
+            if (running != null && running.ownerId == owner) {
+                m = running;
+            } else {
+                var ref = BY_OWNER.get(owner);
+                m = ref == null ? null : ref.get();
+            }
         } catch (Throwable t) {
             // The lookup allocates, and an error escaping an upcall would end the JVM:
             // the caller is running, so its context is live, and unwinding fails the call

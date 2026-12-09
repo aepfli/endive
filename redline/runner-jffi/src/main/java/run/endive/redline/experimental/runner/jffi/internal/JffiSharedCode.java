@@ -10,6 +10,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import run.endive.redline.experimental.api.NativeCode;
 import run.endive.redline.experimental.api.internal.NativeFootprint;
 import run.endive.wasm.WasmEngineException;
@@ -89,8 +90,13 @@ final class JffiSharedCode {
         var stubs = new Closure.Handle[importTypes.length];
         long charged = (long) osPages * osPageSize + NativeFootprint.MAPPING_COST;
         // frees must not reference the shared code, or it would never become unreachable
+        // runs at most once, even if registering it with the cleaner fails partway
+        var freed = new AtomicBoolean();
         Runnable free =
                 () -> {
+                    if (!freed.compareAndSet(false, true)) {
+                        return;
+                    }
                     MAPPED.remove(addr);
                     PM.freePages(addr, osPages);
                     // a disposed slot is reused by other code, so it goes with the region
@@ -120,10 +126,17 @@ final class JffiSharedCode {
             free.run();
             throw e;
         }
+        JffiSharedCode shared;
+        try {
+            shared = new JffiSharedCode(addr);
+            // registered before it is charged, so nothing can leave the region unfreed
+            JffiCleaner.register(shared, free, () -> NativeFootprint.freed(charged));
+        } catch (RuntimeException | Error e) {
+            free.run();
+            throw e;
+        }
         NativeFootprint.allocated(charged);
         MAPPED.add(addr);
-        var shared = new JffiSharedCode(addr);
-        JffiCleaner.register(shared, free, () -> NativeFootprint.freed(charged));
         return shared;
     }
 

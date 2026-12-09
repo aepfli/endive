@@ -233,6 +233,7 @@ public final class JffiNativeMachine implements Machine {
                         + funcTableSize
                         + (long) CtxBuffer.ARGS_BUFFER_CAPACITY * 8
                         + funcTypesArraySize
+                        + (long) tableCount * 12
                         + NativeFootprint.MAPPING_COST;
         frees.push(() -> NativeFootprint.freed(machineBytes));
         NativeFootprint.allocated(machineBytes);
@@ -489,8 +490,15 @@ public final class JffiNativeMachine implements Machine {
     private static long importFromCtx(int funcId, long ctxAddr) {
         JffiNativeMachine m;
         try {
-            var ref = BY_OWNER.get(MEM.getLong(ctxAddr + CtxBuffer.OWNER_ID));
-            m = ref == null ? null : ref.get();
+            long owner = MEM.getLong(ctxAddr + CtxBuffer.OWNER_ID);
+            // Mostly the call comes from the machine running on this thread: no map, no boxing
+            var running = RUNNING.get();
+            if (running != null && running.ownerId == owner) {
+                m = running;
+            } else {
+                var ref = BY_OWNER.get(owner);
+                m = ref == null ? null : ref.get();
+            }
         } catch (Throwable t) {
             // The lookup allocates, and an error escaping a closure is lost: the caller is
             // running, so its context is live, and unwinding fails the call
