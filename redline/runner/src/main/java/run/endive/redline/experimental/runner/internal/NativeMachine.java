@@ -538,14 +538,16 @@ public final class NativeMachine implements Machine {
                 m = ref == null ? null : ref.get();
             }
         } catch (Throwable t) {
-            // The lookup allocates, and an error escaping an upcall would end the JVM:
-            // the caller is running, so its context is live, and unwinding fails the call
+            // the lookup allocates, and an error escaping an upcall would end the JVM
+            m = null;
+        }
+        if (m == null) {
+            // Compiled code is running on this context, so it is live: unwind the guest and
+            // fail the call, rather than hand it a value no host function returned
             ALL.set(ValueLayout.JAVA_INT, ctx + CtxBuffer.TRAP_CODE, CtxBuffer.TRAP_HOST_EXCEPTION);
             return 0L;
         }
-        // 0 when the machine is gone, which no running code can observe; its context may be
-        // freed by then, so nothing is written to it
-        return m == null ? 0L : m.importDispatchDirect(funcId);
+        return m.importDispatchDirect(funcId);
     }
 
     /**
@@ -999,7 +1001,7 @@ public final class NativeMachine implements Machine {
                     new TrapException("indirect call type mismatch");
             case CtxBuffer.TRAP_UNALIGNED_ATOMIC -> new TrapException("unaligned atomic");
             case CtxBuffer.TRAP_INTERRUPTED -> new WasmInterruptedException("Thread interrupted");
-            // marked by an import stub whose lookup of its instance failed
+            // marked by an import stub that could not find its instance
             case CtxBuffer.TRAP_HOST_EXCEPTION ->
                     new WasmEngineException("host function could not be called");
             default -> new WasmEngineException("trap: unknown code " + trapCode);

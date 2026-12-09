@@ -500,14 +500,16 @@ public final class JffiNativeMachine implements Machine {
                 m = ref == null ? null : ref.get();
             }
         } catch (Throwable t) {
-            // The lookup allocates, and an error escaping a closure is lost: the caller is
-            // running, so its context is live, and unwinding fails the call
+            // the lookup allocates, and an error escaping a closure is lost
+            m = null;
+        }
+        if (m == null) {
+            // Compiled code is running on this context, so it is live: unwind the guest and
+            // fail the call, rather than hand it a value no host function returned
             MEM.putInt(ctxAddr + CtxBuffer.TRAP_CODE, CtxBuffer.TRAP_HOST_EXCEPTION);
             return 0L;
         }
-        // 0 when the machine is gone, which no running code can observe; its context may be
-        // freed by then, so nothing is written to it
-        return m == null ? 0L : m.importDispatchDirect(funcId);
+        return m.importDispatchDirect(funcId);
     }
 
     private static void setClosureReturn(Closure.Buffer buf, long result, FunctionType funcType) {
@@ -998,7 +1000,7 @@ public final class JffiNativeMachine implements Machine {
         if (trapCode == CtxBuffer.TRAP_INTERRUPTED) {
             return new WasmInterruptedException("Thread interrupted");
         }
-        // marked by an import stub whose lookup of its instance failed
+        // marked by an import stub that could not find its instance
         if (trapCode == CtxBuffer.TRAP_HOST_EXCEPTION) {
             return new WasmEngineException("host function could not be called");
         }

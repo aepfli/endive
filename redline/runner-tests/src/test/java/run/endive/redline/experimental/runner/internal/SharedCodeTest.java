@@ -13,6 +13,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntSupplier;
 import org.junit.jupiter.api.Test;
@@ -242,6 +243,46 @@ public class SharedCodeTest {
             assertThrows(IllegalStateException.class, () -> ci(fine, 0));
             assertEquals(2, ci(fine, 1));
             assertEquals(2, ci(failing, 1));
+        }
+    }
+
+    @Test
+    public void aReentrantCallFindsItsInstanceOffTheFastPath() {
+        var code = compile(SHARED_TABLE);
+        var aRef = new AtomicReference<Instance>();
+        var bRef = new AtomicReference<Instance>();
+        var aDepth = new AtomicInteger();
+        var failInner = new AtomicBoolean();
+        // a's host calls into b, whose host calls back into a. That inner call of a runs
+        // under b's, so b is the machine running on the thread, and a's import must be found
+        // through the fallback lookup
+        IntSupplier aHost =
+                () -> {
+                    if (aDepth.incrementAndGet() > 1) {
+                        aDepth.decrementAndGet();
+                        if (failInner.get()) {
+                            throw new IllegalStateException("from the inner call");
+                        }
+                        return 1;
+                    }
+                    try {
+                        return callHost(bRef.get()) * 10;
+                    } finally {
+                        aDepth.decrementAndGet();
+                    }
+                };
+        try (var a = buildShared(code, table(), aHost);
+                var b = buildShared(code, table(), () -> callHost(aRef.get()) + 6)) {
+            aRef.set(a);
+            bRef.set(b);
+            for (int i = 0; i < 1000; i++) {
+                assertEquals(70, callHost(a), "a, b, then a again, round " + i);
+            }
+            failInner.set(true);
+            var thrown = assertThrows(IllegalStateException.class, () -> callHost(a));
+            assertEquals("from the inner call", thrown.getMessage());
+            failInner.set(false);
+            assertEquals(70, callHost(a), "and a still works after");
         }
     }
 
