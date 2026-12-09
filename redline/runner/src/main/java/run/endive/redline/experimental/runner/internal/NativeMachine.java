@@ -28,9 +28,6 @@ import run.endive.runtime.TrapException;
 import run.endive.runtime.WasmInterruptedException;
 import run.endive.runtime.WasmRuntimeException;
 import run.endive.wasm.WasmEngineException;
-import run.endive.wasm.WasmModule;
-import run.endive.wasm.types.ExternalType;
-import run.endive.wasm.types.FunctionImport;
 import run.endive.wasm.types.FunctionType;
 import run.endive.wasm.types.ValType;
 import run.endive.wasm.types.Value;
@@ -59,7 +56,8 @@ public final class NativeMachine implements Machine {
     // Live machines by owner id, for the import stubs they share with their code
     private static final ConcurrentHashMap<Long, WeakReference<NativeMachine>> BY_OWNER =
             new ConcurrentHashMap<>();
-    // All of memory, so the import stubs read and mark a context without making a view of it
+    // Every address with bit 63 clear, so the import stubs read and mark a context without
+    // making a view of it
     private static final MemorySegment ALL = MemorySegment.NULL.reinterpret(Long.MAX_VALUE);
     private static final MethodHandle IMPORT_FROM_CTX;
 
@@ -211,6 +209,11 @@ public final class NativeMachine implements Machine {
                         + funcTable.byteSize()
                         + argsBuffer.byteSize()
                         + funcTypesArray.byteSize()
+                        // its table arrays, allocated on the first call
+                        + (long)
+                                        (instance.imports().tableCount()
+                                                + module.tableSection().tableCount())
+                                * 12
                         + NativeFootprint.MAPPING_COST;
         // the arena is freed once this machine is unreachable: drop its entry for the stubs then
         long id = ownerId;
@@ -247,7 +250,7 @@ public final class NativeMachine implements Machine {
 
         // Shared import stubs find this machine by the owner id in the context
         BY_OWNER.put(id, new WeakReference<>(this));
-        this.sharedCode = SharedCode.of(code, importTypes(module, numImports));
+        this.sharedCode = SharedCode.of(code, module);
         this.codeRegion = sharedCode.region();
 
         try {
@@ -278,24 +281,6 @@ public final class NativeMachine implements Machine {
         } catch (Throwable e) {
             throw new WasmEngineException("Failed to set up native code", e);
         }
-    }
-
-    /**
-     * The types {@code module} declares for its function imports: what the import trampolines
-     * were compiled for, so what the stubs shared with them must take.
-     */
-    static FunctionType[] importTypes(WasmModule module, int numImports) {
-        var types = new FunctionType[numImports];
-        int funcId = 0;
-        for (int i = 0; i < module.importSection().importCount(); i++) {
-            var imp = module.importSection().getImport(i);
-            if (imp.importType() == ExternalType.FUNCTION) {
-                types[funcId++] =
-                        (FunctionType)
-                                module.typeSection().getType(((FunctionImport) imp).typeIndex());
-            }
-        }
-        return types;
     }
 
     /** Binds a global this module defines to its slot, as the instance creates it. */
@@ -528,7 +513,8 @@ public final class NativeMachine implements Machine {
     private static long importFromCtx(int funcId, long ctx) {
         NativeMachine m;
         try {
-            long owner = ALL.get(ValueLayout.JAVA_LONG, ctx + CtxBuffer.OWNER_ID);
+            long owner =
+                    ctxView(ctx).get(ValueLayout.JAVA_LONG, ctxOffset(ctx, CtxBuffer.OWNER_ID));
             // Mostly the call comes from the machine running on this thread: no map, no boxing
             var running = RUNNING.get();
             if (running != null && running.ownerId == owner) {
@@ -544,10 +530,28 @@ public final class NativeMachine implements Machine {
         if (m == null) {
             // Compiled code is running on this context, so it is live: unwind the guest and
             // fail the call, rather than hand it a value no host function returned
-            ALL.set(ValueLayout.JAVA_INT, ctx + CtxBuffer.TRAP_CODE, CtxBuffer.TRAP_HOST_EXCEPTION);
+            try {
+                ctxView(ctx)
+                        .set(
+                                ValueLayout.JAVA_INT,
+                                ctxOffset(ctx, CtxBuffer.TRAP_CODE),
+                                CtxBuffer.TRAP_HOST_EXCEPTION);
+            } catch (Throwable t) {
+                // nothing more can be done here: an error escaping an upcall ends the JVM
+            }
             return 0L;
         }
         return m.importDispatchDirect(funcId);
+    }
+
+    // ALL covers addresses with bit 63 clear, so reading a context through it makes no view.
+    // A tagged pointer with the bit set gets a view of its own: one allocation, and correct.
+    private static MemorySegment ctxView(long ctx) {
+        return ctx >= 0 ? ALL : MemorySegment.ofAddress(ctx).reinterpret(CTX_SIZE);
+    }
+
+    private static long ctxOffset(long ctx, long field) {
+        return ctx >= 0 ? ctx + field : field;
     }
 
     /**

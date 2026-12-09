@@ -28,6 +28,7 @@ import run.endive.runtime.ImportValues;
 import run.endive.runtime.Instance;
 import run.endive.runtime.TableInstance;
 import run.endive.wasm.Parser;
+import run.endive.wasm.WasmEngineException;
 import run.endive.wasm.WasmModule;
 import run.endive.wasm.types.FunctionType;
 import run.endive.wasm.types.Table;
@@ -73,6 +74,37 @@ public class SharedCodeTest {
             assertEquals(2, JffiSharedCode.mapped() - before);
             assertEquals(21, sum(a));
             assertEquals(22, sum(b));
+        }
+    }
+
+    @Test
+    public void codeIsNotSharedWithAModuleWhoseImportsHaveOtherTypes() {
+        var code = compile(SHARED_TABLE);
+        var other =
+                Parser.parse(
+                        CorpusResources.getResource("compiled/shared-code-table-i64.wat.wasm"));
+        try (var first = buildShared(code, table(), () -> 1)) {
+            var imports =
+                    ImportValues.builder()
+                            .addFunction(
+                                    new HostFunction(
+                                            "host",
+                                            "id",
+                                            FunctionType.of(List.of(), List.of(ValType.I64)),
+                                            (inst, args) -> new long[] {1}))
+                            .addTable(new ImportTable("env", "t", table()))
+                            .build();
+            // the stubs in the mapping take the first module's types, which this one's differ from
+            var thrown =
+                    assertThrows(
+                            WasmEngineException.class,
+                            () ->
+                                    JffiNativeMachineFactory.builder(other)
+                                            .withImportValues(imports)
+                                            .withPrecompiledCode(code)
+                                            .build());
+            assertTrue(thrown.getMessage().contains("other types"), thrown.getMessage());
+            assertEquals(1, callHost(first), "the first instance is not affected");
         }
     }
 

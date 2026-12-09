@@ -10,7 +10,9 @@ import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import run.endive.redline.experimental.api.NativeCode;
 import run.endive.redline.experimental.api.internal.NativeFootprint;
+import run.endive.redline.experimental.api.internal.TypeMapUtils;
 import run.endive.wasm.WasmEngineException;
+import run.endive.wasm.WasmModule;
 import run.endive.wasm.types.FunctionType;
 
 /**
@@ -37,19 +39,27 @@ final class SharedCode {
     private final Arena arena = Arena.ofAuto();
     // a global view: downcalls keep it without keeping the arena
     private final MemorySegment region;
+    // the stubs' types; holds no reference to the NativeCode, so the cache can drop it
+    private final FunctionType[] importTypes;
 
     private SharedCode(NativeCode code, FunctionType[] importTypes) {
+        this.importTypes = importTypes;
         byte[] image = code.image();
         long size = (Math.max(image.length, 1) + PAGE_SIZE - 1) & -PAGE_SIZE;
         try {
             region = PanamaExecutor.mmapReadWrite(size);
             long charged = size + NativeFootprint.MAPPING_COST;
-            PanamaExecutor.unmapWith(arena, region, () -> charged);
-            NativeFootprint.allocated(charged);
-            // dropped by the arena that unmaps the region, so tests can see it go
             long addr = region.address();
-            MAPPED.add(addr);
-            region.reinterpret(arena, ignored -> MAPPED.remove(addr));
+            // One cleanup, so the address leaves the mapped set before the unmap that could
+            // let a new mapping reuse it, whatever order the arena runs its cleanups in
+            region.reinterpret(
+                    arena,
+                    r -> {
+                        MAPPED.remove(addr);
+                        PanamaExecutor.unmapQuietly(r);
+                        NativeFootprint.freed(charged);
+                    });
+            NativeFootprint.allocated(charged);
             MemorySegment.copy(MemorySegment.ofArray(image), 0, region, 0, image.length);
             for (int funcId = 0; funcId < importTypes.length; funcId++) {
                 var stub = NativeMachine.createImportStub(funcId, importTypes[funcId], arena);
@@ -59,6 +69,8 @@ final class SharedCode {
                         stub.address());
             }
             PanamaExecutor.mprotectExec(region, size);
+            // only a mapping that is ready counts as mapped
+            MAPPED.add(addr);
         } catch (WasmEngineException e) {
             throw e;
         } catch (Throwable e) {
@@ -89,14 +101,21 @@ final class SharedCode {
         return ref != null && ref.get() != null;
     }
 
-    /** Returns the mapping of {@code code}, making it if no live machine shares one. */
-    static synchronized SharedCode of(NativeCode code, FunctionType[] importTypes) {
+    /**
+     * Returns the mapping of {@code code} for {@code module}, making it if no live machine
+     * shares one. The stubs take the types {@code module} declares for its imports, so a
+     * module declaring others cannot share them.
+     */
+    static synchronized SharedCode of(NativeCode code, WasmModule module) {
         var ref = CACHE.get(code);
         var shared = ref == null ? null : ref.get();
         if (shared == null) {
-            shared = new SharedCode(code, importTypes);
+            shared = new SharedCode(code, TypeMapUtils.functionImportTypes(module));
             CACHE.put(code, new WeakReference<>(shared));
             mapped++;
+        } else if (!TypeMapUtils.functionImportTypesMatch(module, shared.importTypes)) {
+            throw new WasmEngineException(
+                    "Native code is shared with a module whose function imports have other types");
         }
         return shared;
     }

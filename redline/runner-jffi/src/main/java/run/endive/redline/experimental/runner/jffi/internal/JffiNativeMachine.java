@@ -30,9 +30,6 @@ import run.endive.runtime.TrapException;
 import run.endive.runtime.WasmInterruptedException;
 import run.endive.runtime.WasmRuntimeException;
 import run.endive.wasm.WasmEngineException;
-import run.endive.wasm.WasmModule;
-import run.endive.wasm.types.ExternalType;
-import run.endive.wasm.types.FunctionImport;
 import run.endive.wasm.types.FunctionType;
 import run.endive.wasm.types.ValType;
 import run.endive.wasm.types.Value;
@@ -262,7 +259,7 @@ public final class JffiNativeMachine implements Machine {
         long id = ownerId;
         BY_OWNER.put(id, new WeakReference<>(this));
         frees.push(() -> BY_OWNER.remove(id));
-        this.sharedCode = JffiSharedCode.of(code, importTypes(module, numImports));
+        this.sharedCode = JffiSharedCode.of(code, module);
         this.codeRegionAddr = sharedCode.address();
 
         try {
@@ -329,24 +326,6 @@ public final class JffiNativeMachine implements Machine {
         }
         first.addSuppressed(next);
         return first;
-    }
-
-    /**
-     * The types {@code module} declares for its function imports: what the import trampolines
-     * were compiled for, so what the stubs shared with them must take.
-     */
-    static FunctionType[] importTypes(WasmModule module, int numImports) {
-        var types = new FunctionType[numImports];
-        int funcId = 0;
-        for (int i = 0; i < module.importSection().importCount(); i++) {
-            var imp = module.importSection().getImport(i);
-            if (imp.importType() == ExternalType.FUNCTION) {
-                types[funcId++] =
-                        (FunctionType)
-                                module.typeSection().getType(((FunctionImport) imp).typeIndex());
-            }
-        }
-        return types;
     }
 
     /** Binds a global this module defines to its slot, as the instance creates it. */

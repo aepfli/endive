@@ -13,7 +13,9 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import run.endive.redline.experimental.api.NativeCode;
 import run.endive.redline.experimental.api.internal.NativeFootprint;
+import run.endive.redline.experimental.api.internal.TypeMapUtils;
 import run.endive.wasm.WasmEngineException;
+import run.endive.wasm.WasmModule;
 import run.endive.wasm.types.FunctionType;
 
 /**
@@ -39,9 +41,12 @@ final class JffiSharedCode {
     private static final Map<NativeCode, WeakReference<JffiSharedCode>> CACHE = new WeakHashMap<>();
 
     private final long addr;
+    // the stubs' types; holds no reference to the NativeCode, so the cache can drop it
+    private final FunctionType[] importTypes;
 
-    private JffiSharedCode(long addr) {
+    private JffiSharedCode(long addr, FunctionType[] importTypes) {
         this.addr = addr;
+        this.importTypes = importTypes;
     }
 
     /** How many mappings have been made, shared or not. */
@@ -67,14 +72,21 @@ final class JffiSharedCode {
         return ref != null && ref.get() != null;
     }
 
-    /** Returns the mapping of {@code code}, making it if no live machine shares one. */
-    static synchronized JffiSharedCode of(NativeCode code, FunctionType[] importTypes) {
+    /**
+     * Returns the mapping of {@code code} for {@code module}, making it if no live machine
+     * shares one. The stubs take the types {@code module} declares for its imports, so a
+     * module declaring others cannot share them.
+     */
+    static synchronized JffiSharedCode of(NativeCode code, WasmModule module) {
         var ref = CACHE.get(code);
         var shared = ref == null ? null : ref.get();
         if (shared == null) {
-            shared = map(code, importTypes);
+            shared = map(code, TypeMapUtils.functionImportTypes(module));
             CACHE.put(code, new WeakReference<>(shared));
             mapped++;
+        } else if (!TypeMapUtils.functionImportTypesMatch(module, shared.importTypes)) {
+            throw new WasmEngineException(
+                    "Native code is shared with a module whose function imports have other types");
         }
         return shared;
     }
@@ -128,7 +140,7 @@ final class JffiSharedCode {
         }
         JffiSharedCode shared;
         try {
-            shared = new JffiSharedCode(addr);
+            shared = new JffiSharedCode(addr, importTypes);
             // registered before it is charged, so nothing can leave the region unfreed
             JffiCleaner.register(shared, free, () -> NativeFootprint.freed(charged));
         } catch (RuntimeException | Error e) {
