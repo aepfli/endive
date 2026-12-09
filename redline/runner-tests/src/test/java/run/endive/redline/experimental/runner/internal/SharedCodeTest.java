@@ -287,14 +287,86 @@ public class SharedCodeTest {
     }
 
     @Test
-    public void aDroppedInstancesFunctionsStayCallableThroughATable() throws Exception {
+    public void reentrantCallsFindTheirInstancesConcurrently() throws Exception {
         var code = compile(SHARED_TABLE);
+        var stop = new AtomicBoolean();
+        var collector =
+                new Thread(
+                        () -> {
+                            while (!stop.get()) {
+                                System.gc();
+                                try {
+                                    Thread.sleep(1);
+                                } catch (InterruptedException e) {
+                                    return;
+                                }
+                            }
+                        });
+        collector.setDaemon(true);
+        collector.start();
+        var wrong = new AtomicInteger();
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        try {
+            var done = new ArrayList<Future<?>>();
+            for (int t = 0; t < 4; t++) {
+                int base = t * 1000;
+                done.add(
+                        pool.submit(
+                                () -> {
+                                    for (int r = 0; r < 150; r++) {
+                                        // every round takes the fallback lookup, under contention
+                                        if (reentrantRound(code, base + r) != (base + r + 6) * 10) {
+                                            wrong.incrementAndGet();
+                                        }
+                                    }
+                                }));
+            }
+            for (var f : done) {
+                f.get();
+            }
+        } finally {
+            stop.set(true);
+            pool.shutdownNow();
+        }
+        assertEquals(0, wrong.get(), "a re-entrant call reached the wrong instance");
+    }
+
+    // a's host calls b, whose host calls back into a, which answers inner: (inner + 6) * 10
+    private static int reentrantRound(NativeCode code, int inner) {
+        var aRef = new AtomicReference<Instance>();
+        var aDepth = new AtomicInteger();
+        var bRef = new AtomicReference<Instance>();
+        IntSupplier aHost =
+                () -> {
+                    if (aDepth.incrementAndGet() > 1) {
+                        aDepth.decrementAndGet();
+                        return inner;
+                    }
+                    try {
+                        return callHost(bRef.get()) * 10;
+                    } finally {
+                        aDepth.decrementAndGet();
+                    }
+                };
+        try (var a = buildShared(code, table(), aHost);
+                var b = buildShared(code, table(), () -> callHost(aRef.get()) + 6)) {
+            aRef.set(a);
+            bRef.set(b);
+            return callHost(a);
+        }
+    }
+
+    @Test
+    public void aDroppedInstancesFunctionsStayCallableThroughATable() throws Exception {
+        // compiled apart, so nothing but the dropped owners keeps the owners' code mapped
+        var ownerCode = compile(SHARED_TABLE);
         var table = table();
-        try (var caller = buildShared(code, table, () -> 2)) {
+        try (var caller = buildShared(compile(SHARED_TABLE), table, () -> 2)) {
             for (int round = 0; round < 50; round++) {
-                putAndDrop(code, table, round);
+                putAndDrop(ownerCode, table, round);
                 System.gc();
-                // the table keeps the owner, so its function and its import still answer
+                // the table keeps the owner, so its code, its function and its import
+                assertTrue(SharedCode.isLive(ownerCode), "the owner's code, round " + round);
                 assertEquals(round, ci(caller, 0), "its defined function, round " + round);
                 assertEquals(round, ci(caller, 1), "its import, round " + round);
             }
