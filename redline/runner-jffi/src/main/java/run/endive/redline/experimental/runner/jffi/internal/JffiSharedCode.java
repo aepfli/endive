@@ -7,7 +7,9 @@ import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Map;
+import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
 import run.endive.redline.experimental.api.NativeCode;
 import run.endive.redline.experimental.api.internal.NativeFootprint;
 import run.endive.wasm.WasmEngineException;
@@ -29,6 +31,9 @@ final class JffiSharedCode {
     // mappings made, for tests to see they are shared
     private static long mapped;
 
+    // addresses of the regions still mapped, for tests to see one released
+    private static final Set<Long> MAPPED = ConcurrentHashMap.newKeySet();
+
     // NativeCode keeps identity equality, so this is keyed by the object
     private static final Map<NativeCode, WeakReference<JffiSharedCode>> CACHE = new WeakHashMap<>();
 
@@ -41,6 +46,18 @@ final class JffiSharedCode {
     /** How many mappings have been made, shared or not. */
     static synchronized long mapped() {
         return mapped;
+    }
+
+    /** The address of the mapping of {@code code}, or 0 when it has none; for tests. */
+    static synchronized long mappedAddress(NativeCode code) {
+        var ref = CACHE.get(code);
+        var shared = ref == null ? null : ref.get();
+        return shared == null ? 0L : shared.addr;
+    }
+
+    /** Whether the region at {@code address} is still mapped; for tests. */
+    static boolean isMapped(long address) {
+        return MAPPED.contains(address);
     }
 
     /** Whether {@code code} is mapped, for tests to see a mapping is released. */
@@ -74,6 +91,7 @@ final class JffiSharedCode {
         // frees must not reference the shared code, or it would never become unreachable
         Runnable free =
                 () -> {
+                    MAPPED.remove(addr);
                     PM.freePages(addr, osPages);
                     // a disposed slot is reused by other code, so it goes with the region
                     for (var stub : stubs) {
@@ -103,6 +121,7 @@ final class JffiSharedCode {
             throw e;
         }
         NativeFootprint.allocated(charged);
+        MAPPED.add(addr);
         var shared = new JffiSharedCode(addr);
         JffiCleaner.register(shared, free, () -> NativeFootprint.freed(charged));
         return shared;

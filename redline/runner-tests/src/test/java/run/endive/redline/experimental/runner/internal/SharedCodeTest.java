@@ -238,11 +238,15 @@ public class SharedCodeTest {
             instances.add(build(code, i));
         }
         assertEquals(1, SharedCode.mapped() - before);
+        long address = SharedCode.mappedAddress(code);
+        assertTrue(SharedCode.isMapped(address), "the instances use a mapped region");
         instances.forEach(Instance::close);
         instances.clear();
         assertTrue(
                 collected(() -> !SharedCode.isLive(code)),
                 "the mapping outlived every instance using it");
+        // the cleanup that unmaps the region and frees the stubs drops it from the mapped set
+        assertTrue(collected(() -> !SharedCode.isMapped(address)), "the region was never unmapped");
 
         try (var again = build(code, 5)) {
             assertEquals(2, SharedCode.mapped() - before, "a new instance maps the code again");

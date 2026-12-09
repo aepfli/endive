@@ -10,7 +10,6 @@ import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
-import java.lang.ref.Cleaner;
 import java.lang.ref.Reference;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
@@ -57,7 +56,6 @@ public final class NativeMachine implements Machine {
     // Live machines by owner id, for the import stubs they share with their code
     private static final ConcurrentHashMap<Long, WeakReference<NativeMachine>> BY_OWNER =
             new ConcurrentHashMap<>();
-    private static final Cleaner OWNER_CLEANER = Cleaner.create();
     // All of memory, so the import stubs read and mark a context without making a view of it
     private static final MemorySegment ALL = MemorySegment.NULL.reinterpret(Long.MAX_VALUE);
     private static final MethodHandle IMPORT_FROM_CTX;
@@ -211,7 +209,14 @@ public final class NativeMachine implements Machine {
                         + argsBuffer.byteSize()
                         + funcTypesArray.byteSize()
                         + NativeFootprint.MAPPING_COST;
-        ctxBuffer.reinterpret(arena, ignored -> NativeFootprint.freed(machineBytes));
+        // the arena is freed once this machine is unreachable: drop its entry for the stubs then
+        long id = ownerId;
+        ctxBuffer.reinterpret(
+                arena,
+                ignored -> {
+                    BY_OWNER.remove(id);
+                    NativeFootprint.freed(machineBytes);
+                });
         NativeFootprint.allocated(machineBytes);
 
         // NativeTables: tables are created by Instance via tableFactory, but Instance
@@ -242,9 +247,7 @@ public final class NativeMachine implements Machine {
         ctxBuffer.set(ValueLayout.JAVA_LONG, CtxBuffer.OWNER_ID, ownerId);
 
         // Shared import stubs find this machine by the owner id in the context
-        long id = ownerId;
         BY_OWNER.put(id, new WeakReference<>(this));
-        OWNER_CLEANER.register(this, () -> BY_OWNER.remove(id));
         this.sharedCode = SharedCode.of(code, importTypes);
         this.codeRegion = sharedCode.region();
 
