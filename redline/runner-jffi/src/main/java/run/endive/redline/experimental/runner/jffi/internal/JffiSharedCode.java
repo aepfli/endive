@@ -1,0 +1,109 @@
+package run.endive.redline.experimental.runner.jffi.internal;
+
+import com.kenai.jffi.Closure;
+import com.kenai.jffi.MemoryIO;
+import com.kenai.jffi.PageManager;
+import java.lang.ref.WeakReference;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.Map;
+import java.util.WeakHashMap;
+import run.endive.redline.experimental.api.NativeCode;
+import run.endive.redline.experimental.api.internal.NativeFootprint;
+import run.endive.wasm.WasmEngineException;
+import run.endive.wasm.types.FunctionType;
+
+/**
+ * The executable copy of a {@link NativeCode}, shared by every machine linked from it.
+ *
+ * <p>The only part of the image that depends on an instance is the stub slot of each import
+ * trampoline. The stubs written there find their instance through the context pointer
+ * compiled code passes them, so one mapping serves every instance. Machines hold this
+ * strongly; once none does, the cleaner unmaps the region and frees the stubs.
+ */
+final class JffiSharedCode {
+
+    private static final MemoryIO MEM = MemoryIO.getInstance();
+    private static final PageManager PM = PageManager.getInstance();
+
+    // mappings made, for tests to see they are shared
+    private static long mapped;
+
+    // NativeCode keeps identity equality, so this is keyed by the object
+    private static final Map<NativeCode, WeakReference<JffiSharedCode>> CACHE = new WeakHashMap<>();
+
+    private final long addr;
+
+    private JffiSharedCode(long addr) {
+        this.addr = addr;
+    }
+
+    /** How many mappings have been made, shared or not. */
+    static synchronized long mapped() {
+        return mapped;
+    }
+
+    /** Returns the mapping of {@code code}, making it if no live machine shares one. */
+    static synchronized JffiSharedCode of(NativeCode code, FunctionType[] importTypes) {
+        var ref = CACHE.get(code);
+        var shared = ref == null ? null : ref.get();
+        if (shared == null) {
+            shared = map(code, importTypes);
+            CACHE.put(code, new WeakReference<>(shared));
+            mapped++;
+        }
+        return shared;
+    }
+
+    private static JffiSharedCode map(NativeCode code, FunctionType[] importTypes) {
+        byte[] image = code.image();
+        int osPageSize = (int) PM.pageSize();
+        int osPages = (Math.max(image.length, 1) + osPageSize - 1) / osPageSize;
+        long addr = PM.allocatePages(osPages, PageManager.PROT_READ | PageManager.PROT_WRITE);
+        if (addr == 0 || addr == -1) {
+            throw new WasmEngineException("Failed to allocate executable code pages");
+        }
+        var stubs = new Closure.Handle[importTypes.length];
+        long charged = (long) osPages * osPageSize + NativeFootprint.MAPPING_COST;
+        // frees must not reference the shared code, or it would never become unreachable
+        Runnable free =
+                () -> {
+                    PM.freePages(addr, osPages);
+                    // a disposed slot is reused by other code, so it goes with the region
+                    for (var stub : stubs) {
+                        if (stub != null) {
+                            stub.dispose();
+                        }
+                    }
+                };
+        try {
+            MEM.putByteArray(addr, image, 0, image.length);
+            for (int funcId = 0; funcId < importTypes.length; funcId++) {
+                stubs[funcId] = JffiNativeMachine.createImportStub(funcId, importTypes[funcId]);
+                // the slot may be unaligned
+                byte[] stubAddress =
+                        ByteBuffer.allocate(8)
+                                .order(ByteOrder.nativeOrder())
+                                .putLong(stubs[funcId].getAddress())
+                                .array();
+                MEM.putByteArray(addr + code.importStubSlotOffset(funcId), stubAddress, 0, 8);
+            }
+            if (!JffiNativeMemory.protect(
+                    addr, osPages, PageManager.PROT_READ | PageManager.PROT_EXEC)) {
+                throw new WasmEngineException("Failed to make native code executable");
+            }
+        } catch (RuntimeException | Error e) {
+            free.run();
+            throw e;
+        }
+        NativeFootprint.allocated(charged);
+        var shared = new JffiSharedCode(addr);
+        JffiCleaner.register(shared, free, () -> NativeFootprint.freed(charged));
+        return shared;
+    }
+
+    /** The address of the start of the executable image. */
+    long address() {
+        return addr;
+    }
+}

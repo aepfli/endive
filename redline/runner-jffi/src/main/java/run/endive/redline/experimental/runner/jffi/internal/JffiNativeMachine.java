@@ -10,21 +10,19 @@ import com.kenai.jffi.HeapInvocationBuffer;
 import com.kenai.jffi.Invoker;
 import com.kenai.jffi.Library;
 import com.kenai.jffi.MemoryIO;
-import com.kenai.jffi.PageManager;
 import com.kenai.jffi.Type;
 import java.lang.ref.Reference;
 import java.lang.ref.WeakReference;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import run.endive.redline.experimental.api.NativeCode;
 import run.endive.redline.experimental.api.internal.CtxBuffer;
 import run.endive.redline.experimental.api.internal.InterruptWatchdog;
 import run.endive.redline.experimental.api.internal.NativeCodeCheck;
-import run.endive.redline.experimental.api.internal.NativeFootprint;
 import run.endive.redline.experimental.api.internal.TypeMapUtils;
 import run.endive.runtime.Instance;
 import run.endive.runtime.Machine;
@@ -54,7 +52,6 @@ public final class JffiNativeMachine implements Machine {
     private static final MemoryIO MEM = MemoryIO.getInstance();
     private static final MemoryIO CHECKED_MEM = MemoryIO.getCheckedInstance();
     private static final Invoker INVOKER = Invoker.getInstance();
-    private static final PageManager PM = PageManager.getInstance();
 
     static final long MEMMOVE_ADDR;
     static final long MEMSET_ADDR;
@@ -94,11 +91,16 @@ public final class JffiNativeMachine implements Machine {
     // Never reused, unlike a context address, so a stale entry cannot match a new instance
     private static final AtomicLong OWNER_IDS = new AtomicLong();
 
+    // Live machines by owner id, for the import stubs they share with their code
+    private static final ConcurrentHashMap<Long, WeakReference<JffiNativeMachine>> BY_OWNER =
+            new ConcurrentHashMap<>();
+
     private final Instance instance;
     private final Function[] entryTrampolines; // entry trampoline per func
     private final FunctionType[] funcTypes; // wasm FunctionType per func
     private final long codeRegionAddr;
-    private final int codeRegionOsPages;
+    // the code is shared with the other machines linked from the same NativeCode
+    private final JffiSharedCode sharedCode;
     private final long ctxBufferAddr;
     private final long funcTableAddr;
     private final long funcTableSize; // byte size
@@ -131,7 +133,6 @@ public final class JffiNativeMachine implements Machine {
     // Closure handles the compiled code calls; their closures reach this machine weakly
     private final Closure.Handle trampolineHandle;
     private final Closure.Handle memGrowHandle;
-    private final Closure.Handle[] importHandles;
 
     // native frees, newest first, handed to the cleaner once construction succeeds
     private final ArrayDeque<Runnable> frees;
@@ -171,7 +172,6 @@ public final class JffiNativeMachine implements Machine {
         int totalFuncs = numImports + module.codeSection().functionBodyCount();
         this.entryTrampolines = new Function[totalFuncs];
         this.funcTypes = new FunctionType[totalFuncs];
-        this.importHandles = new Closure.Handle[numImports];
 
         // Allocate call context buffer
         ctxBufferAddr = allocate(CTX_SIZE);
@@ -227,9 +227,7 @@ public final class JffiNativeMachine implements Machine {
         this.trampolineHandle = track(createTrampolineStub(upcalls));
         this.memGrowHandle = track(createMemGrowStub(upcalls));
         for (int funcId = 0; funcId < numImports; funcId++) {
-            var funcType = instance.imports().function(funcId).functionType();
-            funcTypes[funcId] = funcType;
-            importHandles[funcId] = track(createImportStub(upcalls, funcId, funcType));
+            funcTypes[funcId] = instance.imports().function(funcId).functionType();
         }
 
         // Write pointers to ctxBuffer
@@ -244,42 +242,14 @@ public final class JffiNativeMachine implements Machine {
         MEM.putLong(ctxBufferAddr + CtxBuffer.MEMSET_PTR, MEMSET_ADDR);
         MEM.putLong(ctxBufferAddr + CtxBuffer.OWNER_ID, ownerId);
 
-        byte[] image = code.image();
-
-        // Allocate executable code region via PageManager
-        int osPageSize = (int) PM.pageSize();
-        this.codeRegionOsPages = (Math.max(image.length, 1) + osPageSize - 1) / osPageSize;
-        this.codeRegionAddr =
-                PM.allocatePages(codeRegionOsPages, PageManager.PROT_READ | PageManager.PROT_WRITE);
-        if (codeRegionAddr == 0 || codeRegionAddr == -1) {
-            throw new WasmEngineException("Failed to allocate executable code pages");
-        }
-        long codeAddr = codeRegionAddr;
-        int codePages = codeRegionOsPages;
-        frees.push(() -> PM.freePages(codeAddr, codePages));
-        long codeBytes = (long) codePages * osPageSize + NativeFootprint.MAPPING_COST;
-        frees.push(() -> NativeFootprint.freed(codeBytes));
-        NativeFootprint.allocated(codeBytes);
+        // Shared import stubs find this machine by the owner id in the context
+        long id = ownerId;
+        BY_OWNER.put(id, new WeakReference<>(this));
+        frees.push(() -> BY_OWNER.remove(id));
+        this.sharedCode = JffiSharedCode.of(code, Arrays.copyOf(funcTypes, numImports));
+        this.codeRegionAddr = sharedCode.address();
 
         try {
-            MEM.putByteArray(codeRegionAddr, image, 0, image.length);
-            for (int funcId = 0; funcId < numImports; funcId++) {
-                // the slot may be unaligned
-                byte[] stubAddress =
-                        ByteBuffer.allocate(8)
-                                .order(ByteOrder.nativeOrder())
-                                .putLong(importHandles[funcId].getAddress())
-                                .array();
-                MEM.putByteArray(
-                        codeRegionAddr + code.importStubSlotOffset(funcId), stubAddress, 0, 8);
-            }
-            if (!JffiNativeMemory.protect(
-                    codeRegionAddr,
-                    codeRegionOsPages,
-                    PageManager.PROT_READ | PageManager.PROT_EXEC)) {
-                throw new WasmEngineException("Failed to make native code executable");
-            }
-
             // Compiled code reaches imports through their trampolines
             for (int funcId = 0; funcId < numImports; funcId++) {
                 MEM.putLong(
@@ -440,8 +410,11 @@ public final class JffiNativeMachine implements Machine {
 
     // --- Import upcall stubs ---
 
-    private static Closure.Handle createImportStub(
-            Upcalls upcalls, int funcId, FunctionType funcType) {
+    /**
+     * Creates the stub compiled code calls for import {@code funcId}. It is shared by every
+     * machine linked from the same code, and finds the caller's machine through the context.
+     */
+    static Closure.Handle createImportStub(int funcId, FunctionType funcType) {
         var paramTypes = new ArrayList<Type>();
         paramTypes.add(Type.POINTER); // memBase
         paramTypes.add(Type.POINTER); // ctxPtr
@@ -464,7 +437,7 @@ public final class JffiNativeMachine implements Machine {
         final FunctionType ft = funcType;
         Closure closure =
                 (Closure.Buffer buf) -> {
-                    long result = upcalls.importDispatchDirect(fId);
+                    long result = importFromCtx(fId, buf.getAddress(1));
                     setClosureReturn(buf, result, ft);
                 };
 
@@ -476,6 +449,14 @@ public final class JffiNativeMachine implements Machine {
                                 paramTypes.toArray(new Type[0]),
                                 CallingConvention.DEFAULT);
         return handle;
+    }
+
+    // What the shared import stubs call; 0 when the machine is gone, which no running code can
+    // observe
+    private static long importFromCtx(int funcId, long ctxAddr) {
+        var ref = BY_OWNER.get(MEM.getLong(ctxAddr + CtxBuffer.OWNER_ID));
+        var m = ref == null ? null : ref.get();
+        return m == null ? 0L : m.importDispatchDirect(funcId);
     }
 
     private static void setClosureReturn(Closure.Buffer buf, long result, FunctionType funcType) {
@@ -887,12 +868,6 @@ public final class JffiNativeMachine implements Machine {
 
         Upcalls(JffiNativeMachine machine) {
             this.machine = new WeakReference<>(machine);
-        }
-
-        // 0 when the machine is gone, which no running code can observe
-        long importDispatchDirect(int funcId) {
-            var m = machine.get();
-            return m == null ? 0L : m.importDispatchDirect(funcId);
         }
 
         long callIndirectTrampoline(long ctxAddr) {

@@ -10,9 +10,11 @@ import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.lang.ref.Cleaner;
 import java.lang.ref.Reference;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import run.endive.redline.experimental.api.NativeCode;
@@ -48,10 +50,15 @@ import run.endive.wasm.types.Value;
 public final class NativeMachine implements Machine {
 
     private static final int CTX_SIZE = CtxBuffer.CTX_SIZE;
-    private static final long PAGE_SIZE = 4096;
 
     // Never reused, unlike a context address, so a stale entry cannot match a new instance
     private static final AtomicLong OWNER_IDS = new AtomicLong();
+
+    // Live machines by owner id, for the import stubs they share with their code
+    private static final ConcurrentHashMap<Long, WeakReference<NativeMachine>> BY_OWNER =
+            new ConcurrentHashMap<>();
+    private static final Cleaner OWNER_CLEANER = Cleaner.create();
+    private static final MethodHandle IMPORT_FROM_CTX;
 
     // Conversion handles for adapting downcalls to uniform (MS, MS, long[]) → long.
     // These use Wasm bit-reinterpretation (not numeric casts).
@@ -83,6 +90,11 @@ public final class NativeMachine implements Machine {
                             Value.class,
                             "doubleToLong",
                             MethodType.methodType(long.class, double.class));
+            IMPORT_FROM_CTX =
+                    lookup.findStatic(
+                            NativeMachine.class,
+                            "importFromCtx",
+                            MethodType.methodType(long.class, int.class, MemorySegment.class));
         } catch (NoSuchMethodException | IllegalAccessException e) {
             throw new ExceptionInInitializerError(e);
         }
@@ -93,7 +105,8 @@ public final class NativeMachine implements Machine {
     private final Instance instance;
     private final MethodHandle[] downcalls;
     private final MemorySegment codeRegion;
-    private final long codeRegionSize;
+    // the code is shared with the other machines linked from the same NativeCode
+    private final SharedCode sharedCode;
     private final MemorySegment ctxBuffer;
     private final MemorySegment funcTable;
     private final MemorySegment argsBuffer;
@@ -198,10 +211,9 @@ public final class NativeMachine implements Machine {
         // Host stubs are called by compiled code with the platform ABI
         MemorySegment trampolineStub = createTrampolineStub();
         MemorySegment memGrowStub = createMemGrowStub();
-        MemorySegment[] importStubs = new MemorySegment[numImports];
+        FunctionType[] importTypes = new FunctionType[numImports];
         for (int funcId = 0; funcId < numImports; funcId++) {
-            var funcType = instance.imports().function(funcId).functionType();
-            importStubs[funcId] = createImportStub(funcId, funcType);
+            importTypes[funcId] = instance.imports().function(funcId).functionType();
         }
 
         // Write pointers to ctxBuffer
@@ -216,24 +228,14 @@ public final class NativeMachine implements Machine {
         ctxBuffer.set(ValueLayout.JAVA_LONG, CtxBuffer.MEMSET_PTR, PanamaExecutor.MEMSET_ADDR);
         ctxBuffer.set(ValueLayout.JAVA_LONG, CtxBuffer.OWNER_ID, ownerId);
 
-        byte[] image = code.image();
-        this.codeRegionSize = (Math.max(image.length, 1) + PAGE_SIZE - 1) & -PAGE_SIZE;
+        // Shared import stubs find this machine by the owner id in the context
+        long id = ownerId;
+        BY_OWNER.put(id, new WeakReference<>(this));
+        OWNER_CLEANER.register(this, () -> BY_OWNER.remove(id));
+        this.sharedCode = SharedCode.of(code, importTypes);
+        this.codeRegion = sharedCode.region();
 
         try {
-            codeRegion = PanamaExecutor.mmapReadWrite(codeRegionSize);
-            long size = codeRegionSize + NativeFootprint.MAPPING_COST;
-            // unmapped with the arena; downcalls keep this global view and don't acquire it
-            PanamaExecutor.unmapWith(arena, codeRegion, () -> size);
-            NativeFootprint.allocated(size);
-            MemorySegment.copy(MemorySegment.ofArray(image), 0, codeRegion, 0, image.length);
-            for (int funcId = 0; funcId < numImports; funcId++) {
-                codeRegion.set(
-                        ValueLayout.JAVA_LONG_UNALIGNED,
-                        code.importStubSlotOffset(funcId),
-                        importStubs[funcId].address());
-            }
-            PanamaExecutor.mprotectExec(codeRegion, codeRegionSize);
-
             // Compiled code reaches imports through their trampolines
             for (int funcId = 0; funcId < numImports; funcId++) {
                 funcTable.setAtIndex(
@@ -406,87 +408,94 @@ public final class NativeMachine implements Machine {
 
     // --- Import upcall stubs (native → Java for host imports) ---
 
-    private MemorySegment createImportStub(int funcId, FunctionType funcType) {
-        try {
-            // Build the native descriptor matching compiled function convention:
-            // (ADDRESS memBase, ADDRESS ctxPtr, typed_params...) -> typed_return
-            var layouts = new ArrayList<ValueLayout>();
-            layouts.add(ValueLayout.ADDRESS); // memBase
-            layouts.add(ValueLayout.ADDRESS); // ctxPtr
-            for (ValType param : funcType.params()) {
-                layouts.add(valTypeToLayout(param));
-            }
-
-            // Multi-return follows the compiled convention: results go through
-            // argsBuffer and the call itself returns a dummy i64.
-            boolean multiReturn = funcType.returns().size() > 1;
-
-            ValueLayout returnLayout = null;
-            if (multiReturn) {
-                returnLayout = ValueLayout.JAVA_LONG;
-            } else if (!funcType.returns().isEmpty()) {
-                returnLayout = valTypeToLayout(funcType.returns().get(0));
-            }
-
-            FunctionDescriptor desc;
-            if (returnLayout != null) {
-                desc = FunctionDescriptor.of(returnLayout, layouts.toArray(new ValueLayout[0]));
-            } else {
-                desc = FunctionDescriptor.ofVoid(layouts.toArray(new ValueLayout[0]));
-            }
-
-            // Build Java param types for the MethodHandle
-            var targetParamTypes = new ArrayList<Class<?>>();
-            targetParamTypes.add(MemorySegment.class); // memBase
-            targetParamTypes.add(MemorySegment.class); // ctxPtr
-            for (ValType param : funcType.params()) {
-                targetParamTypes.add(valTypeToJavaClass(param));
-            }
-
-            // importDispatchDirect reads args from ctxBuffer (written by CALL handler)
-            MethodHandle directHandler =
-                    MethodHandles.lookup()
-                            .bind(
-                                    upcalls,
-                                    "importDispatchDirect",
-                                    MethodType.methodType(long.class, int.class));
-            directHandler = MethodHandles.insertArguments(directHandler, 0, funcId);
-            // Now: () -> long
-
-            // Drop all native params (the stub ignores them, reads from ctxBuffer)
-            MethodHandle dropper =
-                    MethodHandles.dropArguments(
-                            directHandler, 0, targetParamTypes.toArray(new Class[0]));
-
-            // Cast return type to match native descriptor
-            if (returnLayout == null) {
-                // Void function: discard the long return value
-                var voidType =
-                        MethodType.methodType(void.class, targetParamTypes.toArray(new Class[0]));
-                dropper = dropper.asType(voidType);
-            } else if (!multiReturn && !funcType.returns().isEmpty()) {
-                var retClass = valTypeToJavaClass(funcType.returns().get(0));
-                if (retClass.equals(float.class)) {
-                    // The long carries the f32 bit pattern, so it has to be
-                    // reinterpreted. A cast would convert numerically and turn the
-                    // bits of 1.5f into 1.06954752E9f.
-                    dropper = MethodHandles.filterReturnValue(dropper, LONG_TO_FLOAT);
-                } else if (retClass.equals(double.class)) {
-                    dropper = MethodHandles.filterReturnValue(dropper, LONG_TO_DOUBLE);
-                } else if (!retClass.equals(long.class)) {
-                    // i32: the value is the low 32 bits, so truncation is correct.
-                    dropper =
-                            MethodHandles.explicitCastArguments(
-                                    dropper,
-                                    MethodType.methodType(
-                                            retClass, targetParamTypes.toArray(new Class[0])));
-                }
-            }
-
-            return Linker.nativeLinker().upcallStub(dropper, desc, arena);
-        } catch (NoSuchMethodException | IllegalAccessException e) {
-            throw new WasmEngineException("Failed to create import stub for func " + funcId, e);
+    /**
+     * Creates the stub compiled code calls for import {@code funcId}. It is shared by every
+     * machine linked from the same code, and finds the caller's machine through the context.
+     */
+    static MemorySegment createImportStub(int funcId, FunctionType funcType, Arena arena) {
+        // Build the native descriptor matching compiled function convention:
+        // (ADDRESS memBase, ADDRESS ctxPtr, typed_params...) -> typed_return
+        var layouts = new ArrayList<ValueLayout>();
+        layouts.add(ValueLayout.ADDRESS); // memBase
+        layouts.add(ValueLayout.ADDRESS); // ctxPtr
+        for (ValType param : funcType.params()) {
+            layouts.add(valTypeToLayout(param));
         }
+
+        // Multi-return follows the compiled convention: results go through
+        // argsBuffer and the call itself returns a dummy i64.
+        boolean multiReturn = funcType.returns().size() > 1;
+
+        ValueLayout returnLayout = null;
+        if (multiReturn) {
+            returnLayout = ValueLayout.JAVA_LONG;
+        } else if (!funcType.returns().isEmpty()) {
+            returnLayout = valTypeToLayout(funcType.returns().get(0));
+        }
+
+        FunctionDescriptor desc;
+        if (returnLayout != null) {
+            desc = FunctionDescriptor.of(returnLayout, layouts.toArray(new ValueLayout[0]));
+        } else {
+            desc = FunctionDescriptor.ofVoid(layouts.toArray(new ValueLayout[0]));
+        }
+
+        // Build Java param types for the MethodHandle
+        var targetParamTypes = new ArrayList<Class<?>>();
+        targetParamTypes.add(MemorySegment.class); // memBase
+        targetParamTypes.add(MemorySegment.class); // ctxPtr
+        for (ValType param : funcType.params()) {
+            targetParamTypes.add(valTypeToJavaClass(param));
+        }
+
+        // importDispatchDirect reads args from the args buffer (written by the caller)
+        MethodHandle directHandler = MethodHandles.insertArguments(IMPORT_FROM_CTX, 0, funcId);
+        // Now: (ctxPtr) -> long
+
+        // Keep only ctxPtr: the wasm params are read from the args buffer
+        MethodHandle dropper = MethodHandles.dropArguments(directHandler, 0, MemorySegment.class);
+        dropper =
+                MethodHandles.dropArguments(
+                        dropper,
+                        2,
+                        targetParamTypes.subList(2, targetParamTypes.size()).toArray(new Class[0]));
+
+        // Cast return type to match native descriptor
+        if (returnLayout == null) {
+            // Void function: discard the long return value
+            var voidType =
+                    MethodType.methodType(void.class, targetParamTypes.toArray(new Class[0]));
+            dropper = dropper.asType(voidType);
+        } else if (!multiReturn && !funcType.returns().isEmpty()) {
+            var retClass = valTypeToJavaClass(funcType.returns().get(0));
+            if (retClass.equals(float.class)) {
+                // The long carries the f32 bit pattern, so it has to be
+                // reinterpreted. A cast would convert numerically and turn the
+                // bits of 1.5f into 1.06954752E9f.
+                dropper = MethodHandles.filterReturnValue(dropper, LONG_TO_FLOAT);
+            } else if (retClass.equals(double.class)) {
+                dropper = MethodHandles.filterReturnValue(dropper, LONG_TO_DOUBLE);
+            } else if (!retClass.equals(long.class)) {
+                // i32: the value is the low 32 bits, so truncation is correct.
+                dropper =
+                        MethodHandles.explicitCastArguments(
+                                dropper,
+                                MethodType.methodType(
+                                        retClass, targetParamTypes.toArray(new Class[0])));
+            }
+        }
+
+        return Linker.nativeLinker().upcallStub(dropper, desc, arena);
+    }
+
+    // What the shared import stubs call; 0 when the machine is gone, which no running code can
+    // observe
+    @SuppressWarnings("unused") // called through IMPORT_FROM_CTX
+    private static long importFromCtx(int funcId, MemorySegment ctxPtr) {
+        long owner = ctxPtr.reinterpret(CTX_SIZE).get(ValueLayout.JAVA_LONG, CtxBuffer.OWNER_ID);
+        var ref = BY_OWNER.get(owner);
+        var m = ref == null ? null : ref.get();
+        return m == null ? 0L : m.importDispatchDirect(funcId);
     }
 
     /**
@@ -884,12 +893,6 @@ public final class NativeMachine implements Machine {
             this.machine = new WeakReference<>(machine);
         }
 
-        // 0 when the machine is gone, which no running code can observe
-        long importDispatchDirect(int funcId) {
-            var m = machine.get();
-            return m == null ? 0L : m.importDispatchDirect(funcId);
-        }
-
         long callIndirectTrampoline(long ctxAddr) {
             var m = machine.get();
             return m == null ? 0L : m.callIndirectTrampoline(ctxAddr);
@@ -952,7 +955,7 @@ public final class NativeMachine implements Machine {
 
     // --- Main dispatch ---
 
-    private ValueLayout valTypeToLayout(ValType type) {
+    private static ValueLayout valTypeToLayout(ValType type) {
         if (type.equals(ValType.I32)) {
             return ValueLayout.JAVA_INT;
         }
@@ -973,7 +976,7 @@ public final class NativeMachine implements Machine {
         throw new WasmEngineException("Unsupported type for native: " + type);
     }
 
-    private Class<?> valTypeToJavaClass(ValType type) {
+    private static Class<?> valTypeToJavaClass(ValType type) {
         if (type.equals(ValType.I32)) {
             return int.class;
         }

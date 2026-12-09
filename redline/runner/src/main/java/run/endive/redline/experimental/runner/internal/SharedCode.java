@@ -1,0 +1,81 @@
+package run.endive.redline.experimental.runner.internal;
+
+import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
+import java.lang.ref.WeakReference;
+import java.util.Map;
+import java.util.WeakHashMap;
+import run.endive.redline.experimental.api.NativeCode;
+import run.endive.redline.experimental.api.internal.NativeFootprint;
+import run.endive.wasm.WasmEngineException;
+import run.endive.wasm.types.FunctionType;
+
+/**
+ * The executable copy of a {@link NativeCode}, shared by every machine linked from it.
+ *
+ * <p>The only part of the image that depends on an instance is the stub slot of each import
+ * trampoline. The stubs written there find their instance through the context pointer
+ * compiled code passes them, so one mapping serves every instance. Machines hold this
+ * strongly; once none does, the arena unmaps the region and frees the stubs.
+ */
+final class SharedCode {
+
+    private static final long PAGE_SIZE = 4096;
+
+    // mappings made, for tests to see they are shared
+    private static long mapped;
+
+    // NativeCode keeps identity equality, so this is keyed by the object
+    private static final Map<NativeCode, WeakReference<SharedCode>> CACHE = new WeakHashMap<>();
+
+    private final Arena arena = Arena.ofAuto();
+    // a global view: downcalls keep it without keeping the arena
+    private final MemorySegment region;
+
+    private SharedCode(NativeCode code, FunctionType[] importTypes) {
+        byte[] image = code.image();
+        long size = (Math.max(image.length, 1) + PAGE_SIZE - 1) & -PAGE_SIZE;
+        try {
+            region = PanamaExecutor.mmapReadWrite(size);
+            long charged = size + NativeFootprint.MAPPING_COST;
+            PanamaExecutor.unmapWith(arena, region, () -> charged);
+            NativeFootprint.allocated(charged);
+            MemorySegment.copy(MemorySegment.ofArray(image), 0, region, 0, image.length);
+            for (int funcId = 0; funcId < importTypes.length; funcId++) {
+                var stub = NativeMachine.createImportStub(funcId, importTypes[funcId], arena);
+                region.set(
+                        ValueLayout.JAVA_LONG_UNALIGNED,
+                        code.importStubSlotOffset(funcId),
+                        stub.address());
+            }
+            PanamaExecutor.mprotectExec(region, size);
+        } catch (WasmEngineException e) {
+            throw e;
+        } catch (Throwable e) {
+            throw new WasmEngineException("Failed to map native code", e);
+        }
+    }
+
+    /** How many mappings have been made, shared or not. */
+    static synchronized long mapped() {
+        return mapped;
+    }
+
+    /** Returns the mapping of {@code code}, making it if no live machine shares one. */
+    static synchronized SharedCode of(NativeCode code, FunctionType[] importTypes) {
+        var ref = CACHE.get(code);
+        var shared = ref == null ? null : ref.get();
+        if (shared == null) {
+            shared = new SharedCode(code, importTypes);
+            CACHE.put(code, new WeakReference<>(shared));
+            mapped++;
+        }
+        return shared;
+    }
+
+    /** The start of the executable image. */
+    MemorySegment region() {
+        return region;
+    }
+}
